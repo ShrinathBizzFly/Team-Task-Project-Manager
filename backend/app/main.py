@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from contextlib import asynccontextmanager
+import asyncio
 from enum import Enum
 from typing import Optional
 
@@ -9,10 +10,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, asc, create_engine, desc, func, select
+from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, asc, create_engine, desc, func, select, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from app.core.config import settings
+from app.services.notification_service import NotificationService
 
 engine = create_engine(settings.database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -114,6 +116,21 @@ class DemoSeedRecord(Base):
     record_id: Mapped[int]=mapped_column()
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
 
+class Notification(Base):
+    __tablename__="notifications"
+    __table_args__=(Index("ix_notifications_recipient_created", "recipient_id", "created_at"), Index("ix_notifications_recipient_read", "recipient_id", "is_read"))
+    id: Mapped[int]=mapped_column(primary_key=True)
+    recipient_id: Mapped[int]=mapped_column(ForeignKey("users.id",ondelete="CASCADE"),index=True)
+    actor_id: Mapped[Optional[int]]=mapped_column(ForeignKey("users.id",ondelete="SET NULL"),nullable=True)
+    title: Mapped[str]=mapped_column(String(180))
+    message: Mapped[str]=mapped_column(String(500))
+    type: Mapped[str]=mapped_column(String(40),index=True)
+    related_entity_type: Mapped[Optional[str]]=mapped_column(String(40),nullable=True)
+    related_entity_id: Mapped[Optional[int]]=mapped_column(nullable=True)
+    is_read: Mapped[bool]=mapped_column(Boolean,default=False,index=True)
+    dedupe_key: Mapped[Optional[str]]=mapped_column(String(255),unique=True,nullable=True)
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc),index=True)
+
 def db():
     session=SessionLocal()
     try: yield session
@@ -168,11 +185,90 @@ class TaskCreate(BaseModel): title:str=Field(min_length=1,max_length=180); descr
 class StatusUpdate(BaseModel): status:TaskStatus
 class TeamCreate(BaseModel): name:str=Field(min_length=1,max_length=160); description:str=Field(default="",max_length=5000); member_ids:list[int]=[]
 class TeamUpdate(BaseModel): name:str=Field(min_length=1,max_length=160); description:str=Field(default="",max_length=5000); member_ids:list[int]=[]
+class NotificationReadUpdate(BaseModel): is_read:bool
+
+notification_service=NotificationService(Notification)
+
+def notify(s:Session, recipient_ids, *, actor_id=None, title, message, notification_type, entity_type=None, entity_id=None, dedupe_key=None):
+    for recipient_id in set(recipient_ids):
+        recipient=s.get(User,recipient_id)
+        if recipient and recipient.is_active:
+            key=f"{dedupe_key}:{recipient_id}" if dedupe_key else None
+            recipient_entity_type=entity_type;recipient_entity_id=entity_id
+            # Employees receive team membership notices but have no team read API.
+            if entity_type=="team" and recipient.role==Role.employee:
+                recipient_entity_type=None;recipient_entity_id=None
+            notification_service.create(s,recipient_id=recipient_id,actor_id=actor_id,title=title,message=message,notification_type=notification_type,related_entity_type=recipient_entity_type,related_entity_id=recipient_entity_id,dedupe_key=key)
+
+def active_admin_ids(s:Session):
+    return list(s.scalars(select(User.id).where(User.role==Role.admin,User.is_active.is_(True))).all())
+
+def notification_out(n:Notification,s:Session,u:User):
+    result={"id":n.id,"title":n.title,"message":n.message,"type":n.type,"is_read":n.is_read,"created_at":n.created_at,"actor_name":None,"related_entity_type":n.related_entity_type,"related_entity_id":n.related_entity_id,"related_project_id":None}
+    actor=s.get(User,n.actor_id) if n.actor_id else None
+    result["actor_name"]=actor.full_name if actor else None
+    entity_type=n.related_entity_type; entity_id=n.related_entity_id
+    allowed=False
+    if entity_type=="project" and entity_id:
+        p=s.get(Project,entity_id);allowed=bool(p and project_access(p,u,s))
+        if allowed: result["related_project_id"]=p.id
+    elif entity_type=="task" and entity_id:
+        t=s.get(Task,entity_id)
+        if t:
+            p=s.get(Project,t.project_id)
+            allowed=bool(u.role==Role.admin or (u.role==Role.manager and p and p.owner_id==u.id) or (u.role==Role.employee and t.assignee_id==u.id))
+            if allowed: result["related_project_id"]=t.project_id
+    elif entity_type=="team" and entity_id:
+        team=s.get(Team,entity_id);allowed=bool(team and (u.role==Role.admin or (u.role==Role.manager and team.manager_id==u.id)))
+    elif entity_type=="user" and entity_id:
+        allowed=u.role==Role.admin or entity_id==u.id
+    else: allowed=entity_type is None
+    if not allowed:
+        result.update(title="Workspace update",message="This item is no longer available.",related_entity_type=None,related_entity_id=None,related_project_id=None)
+    return result
 
 @asynccontextmanager
 async def lifespan(_app):
     Base.metadata.create_all(engine)
-    yield
+    scheduler=asyncio.create_task(deadline_notification_loop()) if settings.notifications_scheduler_enabled else None
+    try: yield
+    finally:
+        if scheduler:
+            scheduler.cancel()
+            try: await scheduler
+            except asyncio.CancelledError: pass
+
+def scan_deadline_notifications():
+    if engine.dialect.name!="postgresql": return 0
+    created=0; today=date.today(); soon=today+timedelta(days=settings.notification_deadline_soon_days)
+    with SessionLocal() as s:
+        with s.begin():
+            locked=s.scalar(select(func.pg_try_advisory_xact_lock(761942018)))
+            if not locked:return 0
+            admins=active_admin_ids(s)
+            for t in s.scalars(select(Task).where(Task.status!=TaskStatus.done,Task.due_date<=soon)).all():
+                p=s.get(Project,t.project_id); recipients=set(admins)|{p.owner_id,t.assignee_id}
+                kind="task_overdue" if t.due_date<today else "task_due_soon"
+                label="overdue" if kind=="task_overdue" else "due soon"
+                for rid in recipients:
+                    n=notification_service.create(s,recipient_id=rid,title=f"Task {label}",message=f"{t.title} is {label}.",notification_type=kind,related_entity_type="task",related_entity_id=t.id,dedupe_key=f"{kind}:{t.id}:{t.due_date}:{rid}")
+                    created+=bool(n)
+            for p in s.scalars(select(Project).where(Project.target_date<=soon)).all():
+                total=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id)) or 0
+                done=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id,Task.status==TaskStatus.done)) or 0
+                if total and total==done:continue
+                kind="project_overdue" if p.target_date<today else "project_due_soon"
+                label="overdue" if kind=="project_overdue" else "due soon"
+                for rid in set(admins)|{p.owner_id}:
+                    n=notification_service.create(s,recipient_id=rid,title=f"Project {label}",message=f"{p.name} is {label}.",notification_type=kind,related_entity_type="project",related_entity_id=p.id,dedupe_key=f"{kind}:{p.id}:{p.target_date}:{rid}")
+                    created+=bool(n)
+    return created
+
+async def deadline_notification_loop():
+    while True:
+        try: await asyncio.to_thread(scan_deadline_notifications)
+        except Exception: pass  # Do not log database details or secrets.
+        await asyncio.sleep(settings.notification_scan_interval_seconds)
 
 app=FastAPI(title="Team Task Manager API",version="1.0.0",lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=settings.cors_origins,allow_credentials=True,allow_methods=["*"],allow_headers=["*"])
@@ -181,6 +277,26 @@ app.add_middleware(CORSMiddleware,allow_origins=settings.cors_origins,allow_cred
 def api_info(): return {"message":"Team Task Manager API is running","api_base":"/api/v1","docs":"/docs","health":"/health"}
 @app.get("/health")
 def health(): return {"status":"ok"}
+
+@app.get("/api/v1/notifications")
+def list_notifications(state:str=Query("all",pattern="^(all|unread|read)$"),offset:int=Query(0,ge=0),limit:int=Query(20,ge=1,le=100),order:str=Query("desc",pattern="^(asc|desc)$"),s:Session=Depends(db),u:User=Depends(current_user)):
+    items,total=notification_service.list_for_recipient(s,u.id,state=state,offset=offset,limit=limit,order=order)
+    return {"items":[notification_out(n,s,u) for n in items],"total":total,"offset":offset,"limit":limit,"unread_count":notification_service.unread_count(s,u.id)}
+@app.get("/api/v1/notifications/unread-count")
+def notification_unread_count(s:Session=Depends(db),u:User=Depends(current_user)):
+    return {"unread_count":notification_service.unread_count(s,u.id)}
+@app.patch("/api/v1/notifications/{notification_id}")
+def update_notification_read(notification_id:int,b:NotificationReadUpdate,s:Session=Depends(db),u:User=Depends(current_user)):
+    n=notification_service.set_read(s,u.id,notification_id,b.is_read)
+    if not n:raise HTTPException(404,"Notification not found")
+    s.commit();return notification_out(n,s,u)
+@app.post("/api/v1/notifications/read-all")
+def read_all_notifications(s:Session=Depends(db),u:User=Depends(current_user)):
+    count=notification_service.mark_all_read(s,u.id);s.commit();return {"updated":count}
+@app.delete("/api/v1/notifications/{notification_id}",status_code=204)
+def delete_notification(notification_id:int,s:Session=Depends(db),u:User=Depends(current_user)):
+    if not notification_service.delete(s,u.id,notification_id):raise HTTPException(404,"Notification not found")
+    s.commit();return Response(status_code=204)
 
 @app.post("/api/v1/auth/login")
 def login(body:Login,s:Session=Depends(db)):
@@ -213,7 +329,7 @@ def get_user(user_id:int,s:Session=Depends(db),u:User=Depends(current_user)):
 @app.post("/api/v1/users",status_code=201)
 def create_user(b:UserCreate,s:Session=Depends(db),u:User=Depends(roles(Role.admin))):
     if s.scalar(select(User).where(User.email==b.email.lower())): raise HTTPException(409,"Email already exists")
-    x=User(full_name=b.full_name,email=b.email.lower(),hashed_password=pwd.hash(b.password),role=b.role);s.add(x);s.commit();s.refresh(x);return user_out(x)
+    x=User(full_name=b.full_name,email=b.email.lower(),hashed_password=pwd.hash(b.password),role=b.role);s.add(x);s.flush();notify(s,active_admin_ids(s),actor_id=u.id,title="Account created",message=f"An account was created for {x.full_name}.",notification_type="user_created",entity_type="user",entity_id=x.id);s.commit();s.refresh(x);return user_out(x)
 @app.put("/api/v1/users/{user_id}")
 def update_user(user_id:int,b:UserUpdate,s:Session=Depends(db),u:User=Depends(roles(Role.admin))):
     x=s.get(User,user_id)
@@ -229,14 +345,17 @@ def toggle_user(user_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.admi
     if not x: raise HTTPException(404,"User not found")
     if x.id==u.id: raise HTTPException(400,"You cannot deactivate your own account")
     protect_last_admin(s,x,new_active=not x.is_active)
-    x.is_active=not x.is_active;s.commit();return user_out(x)
+    x.is_active=not x.is_active
+    if x.is_active:notify(s,[x.id],actor_id=u.id,title="Account activated",message="Your account is active again.",notification_type="user_activated",entity_type="user",entity_id=x.id)
+    notify(s,active_admin_ids(s),actor_id=u.id,title="Account status changed",message=f"Account status changed for {x.full_name}.",notification_type="user_status_changed",entity_type="user",entity_id=x.id)
+    s.commit();return user_out(x)
 @app.delete("/api/v1/users/{user_id}",status_code=204)
 def deactivate_user(user_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.admin))):
     x=s.get(User,user_id)
     if not x: raise HTTPException(404,"User not found")
     if x.id==u.id: raise HTTPException(400,"You cannot deactivate your own account")
     protect_last_admin(s,x,new_active=False)
-    x.is_active=False;s.commit();return Response(status_code=204)
+    x.is_active=False;notify(s,active_admin_ids(s),actor_id=u.id,title="Account deactivated",message=f"Account deactivated for {x.full_name}.",notification_type="user_status_changed",entity_type="user",entity_id=x.id);s.commit();return Response(status_code=204)
 
 @app.get("/api/v1/projects")
 def projects(sort_by:str="target_date",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(current_user)):
@@ -261,6 +380,10 @@ def create_project(b:ProjectCreate,s:Session=Depends(db),u:User=Depends(roles(Ro
         m=s.get(User,uid)
         if not m or m.role!=Role.employee: raise HTTPException(422,"Project members must be employees")
         s.add(ProjectMember(project_id=p.id,user_id=uid))
+    notify(s,active_admin_ids(s),actor_id=u.id,title="Project created",message=f"{p.name} was created.",notification_type="project_created",entity_type="project",entity_id=p.id)
+    workspace_recipients=set(b.member_ids)
+    if owner.role!=Role.admin:workspace_recipients.add(owner.id)
+    notify(s,workspace_recipients,actor_id=u.id,title="Project workspace",message=f"You were added to {p.name}.",notification_type="project_created",entity_type="project",entity_id=p.id)
     s.commit();s.refresh(p);return project_out(p,s)
 @app.get("/api/v1/projects/{project_id}")
 def get_project(project_id:int,s:Session=Depends(db),u:User=Depends(current_user)):
@@ -280,7 +403,8 @@ def add_project_member(project_id:int,b:dict,s:Session=Depends(db),u:User=Depend
     m=s.get(User,b.get("user_id"))
     if not m or m.role!=Role.employee:raise HTTPException(422,"Project members must be employees")
     existing=s.get(ProjectMember,(project_id,m.id))
-    if not existing:s.add(ProjectMember(project_id=project_id,user_id=m.id));s.commit()
+    if not existing:
+        s.add(ProjectMember(project_id=project_id,user_id=m.id));notify(s,[m.id],actor_id=u.id,title="Added to project",message=f"You were added to {p.name}.",notification_type="project_member_added",entity_type="project",entity_id=p.id);s.commit()
     return user_out(m)
 @app.delete("/api/v1/projects/{project_id}/members/{user_id}",status_code=204)
 def remove_project_member(project_id:int,user_id:int,s:Session=Depends(db),u:User=Depends(current_user)):
@@ -288,7 +412,8 @@ def remove_project_member(project_id:int,user_id:int,s:Session=Depends(db),u:Use
     if not p or (u.role!=Role.admin and p.owner_id!=u.id):raise HTTPException(404,"Project not found")
     if s.scalar(select(Task.id).where(Task.project_id==project_id,Task.assignee_id==user_id)):raise HTTPException(409,"Reassign this member's tasks before removing them")
     row=s.get(ProjectMember,(project_id,user_id))
-    if row:s.delete(row);s.commit()
+    if row:
+        s.delete(row);notify(s,[user_id],actor_id=u.id,title="Removed from project",message=f"You were removed from {p.name}.",notification_type="project_member_removed");s.commit()
     return Response(status_code=204)
 @app.put("/api/v1/projects/{project_id}")
 def edit_project(project_id:int,b:ProjectCreate,s:Session=Depends(db),u:User=Depends(current_user)):
@@ -306,6 +431,8 @@ def edit_project(project_id:int,b:ProjectCreate,s:Session=Depends(db),u:User=Dep
     if b.team_id:
         team=s.get(Team,b.team_id)
         if not team or (u.role==Role.manager and team.manager_id!=u.id):raise HTTPException(404,"Team not found")
+    old_target=p.target_date
+    old_members=set(s.scalars(select(ProjectMember.user_id).where(ProjectMember.project_id==p.id)).all())
     p.team_id=b.team_id
     p.name=b.name;p.description=b.description;p.start_date=b.start_date;p.target_date=b.target_date
     s.query(ProjectMember).filter_by(project_id=p.id).delete()
@@ -313,6 +440,11 @@ def edit_project(project_id:int,b:ProjectCreate,s:Session=Depends(db),u:User=Dep
         m=s.get(User,uid)
         if not m or m.role!=Role.employee:raise HTTPException(422,"Project members must be employees")
         s.add(ProjectMember(project_id=p.id,user_id=uid))
+    added_members=requested-old_members;removed_members=old_members-requested
+    notify(s,added_members,actor_id=u.id,title="Added to project",message=f"You were added to {p.name}.",notification_type="project_member_added",entity_type="project",entity_id=p.id)
+    notify(s,removed_members,actor_id=u.id,title="Removed from project",message=f"You were removed from {p.name}.",notification_type="project_member_removed")
+    if old_target!=p.target_date:
+        notify(s,[p.owner_id,*b.member_ids,*active_admin_ids(s)],actor_id=u.id,title="Project deadline changed",message=f"The target date for {p.name} changed.",notification_type="project_updated",entity_type="project",entity_id=p.id)
     s.add(Activity(user_id=u.id,project_id=p.id,action="project_updated",description=f"Updated project {p.name}"));s.commit();return project_out(p,s)
 @app.delete("/api/v1/projects/{project_id}",status_code=204)
 def delete_project(project_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.admin))):
@@ -340,7 +472,7 @@ def create_task(b:TaskCreate,s:Session=Depends(db),u:User=Depends(roles(Role.adm
     if not p or (u.role==Role.manager and p.owner_id!=u.id):raise HTTPException(404,"Project not found")
     if not a or a.role!=Role.employee:raise HTTPException(422,"Assignee must be an employee")
     if s.scalar(select(ProjectMember).where(ProjectMember.project_id==p.id,ProjectMember.user_id==a.id)) is None:raise HTTPException(422,"Add the assignee to the project before assigning a task")
-    t=Task(**b.model_dump(),created_by=u.id);s.add(t);s.flush();s.add(Activity(user_id=u.id,project_id=p.id,task_id=t.id,action="task_created",description=f"Created task {t.title}"));s.commit();s.refresh(t);return task_out(t,s)
+    t=Task(**b.model_dump(),created_by=u.id);s.add(t);s.flush();s.add(Activity(user_id=u.id,project_id=p.id,task_id=t.id,action="task_created",description=f"Created task {t.title}"));notify(s,[a.id],actor_id=u.id,title="Task assigned",message=f"You were assigned {t.title}.",notification_type="task_assigned",entity_type="task",entity_id=t.id);notify(s,[p.owner_id,*active_admin_ids(s)],actor_id=u.id,title="Task created",message=f"{t.title} was created in {p.name}.",notification_type="task_created",entity_type="task",entity_id=t.id);s.commit();s.refresh(t);return task_out(t,s)
 @app.get("/api/v1/tasks/{task_id}")
 def get_task(task_id:int,s:Session=Depends(db),u:User=Depends(current_user)):
     t=s.get(Task,task_id)
@@ -353,7 +485,15 @@ def change_task_status(task_id:int,b:StatusUpdate,s:Session=Depends(db),u:User=D
     t=s.get(Task,task_id)
     if not t or (u.role==Role.employee and t.assignee_id!=u.id):raise HTTPException(404,"Task not found")
     if u.role==Role.manager and s.get(Project,t.project_id).owner_id!=u.id:raise HTTPException(404,"Task not found")
-    t.status=b.status;s.add(Activity(user_id=u.id,project_id=t.project_id,task_id=t.id,action="status_changed",description=f"Updated {t.title} to {b.status.value}"));s.commit();return task_out(t,s)
+    old_status=t.status
+    if old_status!=b.status:
+        t.status=b.status;s.add(Activity(user_id=u.id,project_id=t.project_id,task_id=t.id,action="status_changed",description=f"Updated {t.title} to {b.status.value}"))
+        p=s.get(Project,t.project_id);notify(s,[p.owner_id,*active_admin_ids(s)],actor_id=u.id,title="Task status changed",message=f"{t.title} is now {b.status.value.replace('_',' ')}.",notification_type="task_status_changed",entity_type="task",entity_id=t.id)
+        if t.assignee_id!=u.id:notify(s,[t.assignee_id],actor_id=u.id,title="Task status changed",message=f"{t.title} is now {b.status.value.replace('_',' ')}.",notification_type="task_status_changed",entity_type="task",entity_id=t.id)
+        total=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id)) or 0;done=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id,Task.status==TaskStatus.done)) or 0
+        if total and done==total and old_status!=TaskStatus.done:notify(s,[p.owner_id,*active_admin_ids(s)],actor_id=u.id,title="Project completed",message=f"All tasks in {p.name} are complete.",notification_type="project_completed",entity_type="project",entity_id=p.id)
+        s.commit()
+    return task_out(t,s)
 @app.put("/api/v1/tasks/{task_id}")
 def edit_task(task_id:int,b:TaskCreate,s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
     t=s.get(Task,task_id)
@@ -364,8 +504,26 @@ def edit_task(task_id:int,b:TaskCreate,s:Session=Depends(db),u:User=Depends(role
     a=s.get(User,b.assignee_id)
     if not a or a.role!=Role.employee:raise HTTPException(422,"Assignee must be an employee")
     if s.scalar(select(ProjectMember).where(ProjectMember.project_id==b.project_id,ProjectMember.user_id==a.id)) is None:raise HTTPException(422,"Add the assignee to the project before assigning a task")
-    for k,v in b.model_dump().items():setattr(t,k,v)
-    s.add(Activity(user_id=u.id,project_id=t.project_id,task_id=t.id,action="task_updated",description=f"Updated task {t.title}"));s.commit();return task_out(t,s)
+    previous_assignee=t.assignee_id
+    values=b.model_dump()
+    previous_values={key:getattr(t,key) for key in values}
+    changed={key for key,value in values.items() if previous_values[key]!=value}
+    for k,v in values.items():setattr(t,k,v)
+    if previous_assignee!=t.assignee_id:
+        notify(s,[t.assignee_id],actor_id=u.id,title="Task assigned",message=f"You were assigned {t.title}.",notification_type="task_assigned",entity_type="task",entity_id=t.id)
+        notify(s,[previous_assignee],actor_id=u.id,title="Task reassigned",message=f"You are no longer assigned to {t.title}.",notification_type="task_reassigned")
+    if changed:
+        p=s.get(Project,t.project_id)
+        labels={"status":"status","priority":"priority","due_date":"deadline","assignee_id":"assignee","title":"title","description":"details","project_id":"project"}
+        changed_text=", ".join(labels[key] for key in sorted(changed) if key in labels)
+        notify(s,[p.owner_id,*active_admin_ids(s),t.assignee_id],actor_id=u.id,title="Task updated",message=f"{t.title} changed: {changed_text}.",notification_type="task_updated",entity_type="task",entity_id=t.id)
+        if "status" in changed:
+            total=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id)) or 0
+            done=s.scalar(select(func.count(Task.id)).where(Task.project_id==p.id,Task.status==TaskStatus.done)) or 0
+            if total and done==total and previous_values["status"]!=TaskStatus.done:
+                notify(s,[p.owner_id,*active_admin_ids(s)],actor_id=u.id,title="Project completed",message=f"All tasks in {p.name} are complete.",notification_type="project_completed",entity_type="project",entity_id=p.id)
+        s.add(Activity(user_id=u.id,project_id=t.project_id,task_id=t.id,action="task_updated",description=f"Updated task {t.title}"))
+    s.commit();return task_out(t,s)
 @app.delete("/api/v1/tasks/{task_id}",status_code=204)
 def delete_task(task_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
     t=s.get(Task,task_id)
@@ -389,12 +547,15 @@ def create_team(b:TeamCreate,s:Session=Depends(db),u:User=Depends(roles(Role.adm
         m=s.get(User,uid)
         if not m or m.role!=Role.employee:raise HTTPException(422,"Team members must be employees")
         s.add(TeamMember(team_id=t.id,user_id=uid))
+    notify(s,set(b.member_ids)|{t.manager_id},actor_id=u.id,title="Team created",message=f"You were added to {t.name}.",notification_type="team_created",entity_type="team",entity_id=t.id)
     s.commit();return team_out(t,s)
 @app.put("/api/v1/teams/{team_id}")
 def update_team(team_id:int,b:TeamUpdate,s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
     t=s.get(Team,team_id)
     if not t or (u.role==Role.manager and t.manager_id!=u.id):raise HTTPException(404,"Team not found")
     members=[]
+    old_members=set(s.scalars(select(TeamMember.user_id).where(TeamMember.team_id==t.id)).all())
+    old_name,old_description=t.name,t.description
     for uid in set(b.member_ids):
         m=s.get(User,uid)
         if not m or m.role!=Role.employee:raise HTTPException(422,"Team members must be employees")
@@ -402,6 +563,10 @@ def update_team(team_id:int,b:TeamUpdate,s:Session=Depends(db),u:User=Depends(ro
     t.name=b.name;t.description=b.description
     s.query(TeamMember).filter_by(team_id=t.id).delete()
     for uid in members:s.add(TeamMember(team_id=t.id,user_id=uid))
+    notify(s,set(members)-old_members,actor_id=u.id,title="Added to team",message=f"You were added to {t.name}.",notification_type="team_member_added",entity_type="team",entity_id=t.id)
+    notify(s,old_members-set(members),actor_id=u.id,title="Removed from team",message=f"You were removed from {t.name}.",notification_type="team_member_removed")
+    if (old_name,old_description)!=(t.name,t.description):
+        notify(s,old_members & set(members) | {t.manager_id},actor_id=u.id,title="Team updated",message=f"{t.name} was updated.",notification_type="team_updated",entity_type="team",entity_id=t.id)
     s.commit()
     return team_out(t,s)
 @app.delete("/api/v1/teams/{team_id}",status_code=204)
@@ -416,14 +581,16 @@ def add_team_member(team_id:int,b:dict,s:Session=Depends(db),u:User=Depends(role
     m=s.get(User,b.get("user_id"))
     if not m or m.role!=Role.employee:raise HTTPException(422,"Team members must be employees")
     row=s.get(TeamMember,(team_id,m.id))
-    if not row:s.add(TeamMember(team_id=team_id,user_id=m.id));s.commit()
+    if not row:
+        s.add(TeamMember(team_id=team_id,user_id=m.id));notify(s,[m.id],actor_id=u.id,title="Added to team",message=f"You were added to {t.name}.",notification_type="team_member_added",entity_type="team",entity_id=t.id);s.commit()
     return user_out(m)
 @app.delete("/api/v1/teams/{team_id}/members/{user_id}",status_code=204)
 def remove_team_member(team_id:int,user_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
     t=s.get(Team,team_id)
     if not t or (u.role==Role.manager and t.manager_id!=u.id):raise HTTPException(404,"Team not found")
     row=s.get(TeamMember,(team_id,user_id))
-    if row:s.delete(row);s.commit()
+    if row:
+        s.delete(row);notify(s,[user_id],actor_id=u.id,title="Removed from team",message=f"You were removed from {t.name}.",notification_type="team_member_removed");s.commit()
     return Response(status_code=204)
 @app.get("/api/v1/dashboard/summary")
 def dashboard(s:Session=Depends(db),u:User=Depends(current_user)):

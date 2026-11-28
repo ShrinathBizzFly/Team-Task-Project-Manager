@@ -9,6 +9,12 @@ class Settings:
     secret_key = os.getenv("SECRET_KEY", "dev-only-change-this-key-before-deployment")
     algorithm = "HS256"
     access_token_minutes = int(os.getenv("ACCESS_TOKEN_MINUTES", "60"))
-    cors_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
+    cors_origins = [origin.strip() for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:5175,http://127.0.0.1:5175",
+    ).split(",") if origin.strip()]
+    notifications_scheduler_enabled = os.getenv("NOTIFICATIONS_SCHEDULER_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+    notification_scan_interval_seconds = max(30, int(os.getenv("NOTIFICATION_SCAN_INTERVAL_SECONDS", "300")))
+    notification_deadline_soon_days = max(0, int(os.getenv("NOTIFICATION_DEADLINE_SOON_DAYS", "1")))
 
 settings = Settings()
