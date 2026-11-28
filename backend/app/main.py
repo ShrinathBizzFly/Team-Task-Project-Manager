@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, asc, create_engine, desc, func, select
+from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, asc, create_engine, desc, func, or_, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from app.core.config import settings
@@ -125,8 +125,10 @@ def project_out(p, session):
     owner=session.get(User,p.owner_id)
     team=session.get(Team,p.team_id) if p.team_id else None
     completed=sum(t.status==TaskStatus.done for t in tasks)
+    in_progress=sum(t.status==TaskStatus.in_progress for t in tasks)
+    todo=sum(t.status==TaskStatus.todo for t in tasks)
     project_status="completed" if tasks and completed==len(tasks) else "overdue" if p.target_date<date.today() else "active"
-    return {"id":p.id,"name":p.name,"description":p.description,"owner_id":p.owner_id,"owner_role":owner.role.value,"manager":owner.full_name,"team_id":p.team_id,"team":team.name if team else None,"start_date":p.start_date,"target_date":p.target_date,"status":project_status,"total_tasks":len(tasks),"completed_tasks":completed,"progress":round(100*completed/len(tasks)) if tasks else 0}
+    return {"id":p.id,"name":p.name,"description":p.description,"owner_id":p.owner_id,"owner_role":owner.role.value,"manager":owner.full_name,"team_id":p.team_id,"team":team.name if team else None,"start_date":p.start_date,"target_date":p.target_date,"status":project_status,"total_tasks":len(tasks),"completed_tasks":completed,"in_progress_tasks":in_progress,"todo_tasks":todo,"progress":round(100*completed/len(tasks)) if tasks else 0}
 def task_out(t, session):
     p=session.get(Project,t.project_id); u=session.get(User,t.assignee_id); creator=session.get(User,t.created_by)
     return {"id":t.id,"title":t.title,"description":t.description,"project_id":t.project_id,"project":p.name if p else "","assignee_id":t.assignee_id,"assignee":u.full_name if u else "","created_by":t.created_by,"assigned_by":creator.full_name if creator else "","priority":t.priority.value,"status":t.status.value,"due_date":t.due_date,"created_at":t.created_at,"updated_at":t.updated_at}
@@ -194,10 +196,11 @@ def logout(): return Response(status_code=204)
 def me(u:User=Depends(current_user)): return user_out(u)
 
 @app.get("/api/v1/users")
-def list_users(search:str="",role:Optional[Role]=None,sort_by:str="full_name",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
+def list_users(search:str="",role:Optional[Role]=None,is_active:Optional[bool]=None,sort_by:str="full_name",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):
     q=select(User)
     if u.role==Role.manager: q=q.where(User.role==Role.employee)
     if role: q=q.where(User.role==role)
+    if is_active is not None:q=q.where(User.is_active.is_(is_active))
     if search: q=q.where((User.full_name.ilike(f"%{search}%"))|(User.email.ilike(f"%{search}%")))
     col={"full_name":User.full_name,"email":User.email,"role":User.role,"created_at":User.created_at}.get(sort_by,User.full_name)
     return [user_out(x) for x in s.scalars(q.order_by(desc(col) if descending else asc(col)).offset(offset).limit(limit)).all()]
@@ -242,7 +245,7 @@ def deactivate_user(user_id:int,s:Session=Depends(db),u:User=Depends(roles(Role.
 def projects(sort_by:str="target_date",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(current_user)):
     q=select(Project)
     if u.role==Role.manager:q=q.where(Project.owner_id==u.id)
-    elif u.role==Role.employee:q=q.join(Task,Task.project_id==Project.id).where(Task.assignee_id==u.id).distinct()
+    elif u.role==Role.employee:q=q.where(or_(Project.id.in_(select(ProjectMember.project_id).where(ProjectMember.user_id==u.id)),Project.id.in_(select(Task.project_id).where(Task.assignee_id==u.id))))
     col={"name":Project.name,"start_date":Project.start_date,"target_date":Project.target_date,"created_at":Project.created_at}.get(sort_by,Project.target_date)
     return [project_out(p,s) for p in s.scalars(q.order_by(desc(col) if descending else asc(col)).offset(offset).limit(limit)).all()]
 @app.post("/api/v1/projects",status_code=201)
@@ -321,7 +324,7 @@ def delete_project(project_id:int,s:Session=Depends(db),u:User=Depends(roles(Rol
     s.delete(p);s.commit();return Response(status_code=204)
 
 @app.get("/api/v1/tasks")
-def tasks(status_filter:Optional[TaskStatus]=Query(None,alias="status"),project_id:Optional[int]=None,priority:Optional[Priority]=None,assignee_id:Optional[int]=None,team_id:Optional[int]=None,due_before:Optional[date]=None,due_after:Optional[date]=None,sort_by:str="due_date",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(current_user)):
+def tasks(status_filter:Optional[TaskStatus]=Query(None,alias="status"),project_id:Optional[int]=None,priority:Optional[Priority]=None,assignee_id:Optional[int]=None,team_id:Optional[int]=None,due_before:Optional[date]=None,due_after:Optional[date]=None,overdue:bool=False,sort_by:str="due_date",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(current_user)):
     q=select(Task)
     if u.role==Role.employee:q=q.where(Task.assignee_id==u.id)
     elif u.role==Role.manager:q=q.join(Project,Project.id==Task.project_id).where(Project.owner_id==u.id)
@@ -332,6 +335,7 @@ def tasks(status_filter:Optional[TaskStatus]=Query(None,alias="status"),project_
     if team_id and u.role!=Role.employee:q=q.join(Project,Project.id==Task.project_id).where(Project.team_id==team_id)
     if due_before:q=q.where(Task.due_date<=due_before)
     if due_after:q=q.where(Task.due_date>=due_after)
+    if overdue:q=q.where(Task.due_date<date.today(),Task.status!=TaskStatus.done)
     col={"title":Task.title,"priority":Task.priority,"status":Task.status,"due_date":Task.due_date,"created_at":Task.created_at,"updated_at":Task.updated_at}.get(sort_by,Task.due_date)
     return [task_out(t,s) for t in s.scalars(q.order_by(desc(col) if descending else asc(col)).offset(offset).limit(limit)).all()]
 @app.post("/api/v1/tasks",status_code=201)
@@ -428,7 +432,7 @@ def remove_team_member(team_id:int,user_id:int,s:Session=Depends(db),u:User=Depe
 @app.get("/api/v1/dashboard/summary")
 def dashboard(s:Session=Depends(db),u:User=Depends(current_user)):
     tq=select(Task);pq=select(Project)
-    if u.role==Role.employee:tq=tq.where(Task.assignee_id==u.id);pq=pq.join(Task,Task.project_id==Project.id).where(Task.assignee_id==u.id).distinct()
+    if u.role==Role.employee:tq=tq.where(Task.assignee_id==u.id);pq=pq.where(or_(Project.id.in_(select(ProjectMember.project_id).where(ProjectMember.user_id==u.id)),Project.id.in_(select(Task.project_id).where(Task.assignee_id==u.id))))
     if u.role==Role.manager:tq=tq.join(Project,Project.id==Task.project_id).where(Project.owner_id==u.id);pq=pq.where(Project.owner_id==u.id)
     ts=s.scalars(tq).all();ps=s.scalars(pq).all()
     aq=select(Activity).outerjoin(Project,Project.id==Activity.project_id).outerjoin(Task,Task.id==Activity.task_id).order_by(Activity.created_at.desc()).limit(8)

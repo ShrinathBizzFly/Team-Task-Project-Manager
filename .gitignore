@@ -1,11 +1,15 @@
 # Python / Backend
 backend/.venv/
 backend/venv/
+venv/
+env/
 backend/.env
 __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.coverage
+htmlcov/
 .mypy_cache/
 .ruff_cache/
 
