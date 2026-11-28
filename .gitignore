@@ -25,6 +25,11 @@ frontend/.env.*.local
 .DS_Store
 Thumbs.db
 .vscode/
+.idea/
 
 # Logs
 *.log
+
+# Test and build outputs
+coverage/
+build/

@@ -1,0 +1,104 @@
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.main as main
+
+@pytest.fixture
+def client(monkeypatch):
+    engine=create_engine("sqlite://",connect_args={"check_same_thread":False},poolclass=StaticPool)
+    main.Base.metadata.create_all(engine)
+    factory=sessionmaker(bind=engine,autoflush=False,expire_on_commit=False)
+    def override_db():
+        session=factory()
+        try: yield session
+        finally: session.close()
+    monkeypatch.setattr(main,"engine",engine)
+    main.app.dependency_overrides[main.db]=override_db
+    with factory() as s:
+        s.add(main.User(full_name="Test Admin",email="admin@example.com",hashed_password=main.pwd.hash("AdminPassword!123"),role=main.Role.admin))
+        s.add(main.User(full_name="Test Employee",email="employee@example.com",hashed_password=main.pwd.hash("EmployeePassword!123"),role=main.Role.employee))
+        s.commit()
+    with TestClient(main.app) as c: yield c
+    main.app.dependency_overrides.clear()
+    engine.dispose()
+
+def token(client,email,password):
+    r=client.post("/api/v1/auth/login",json={"email":email,"password":password})
+    assert r.status_code==200
+    return r.json()["access_token"]
+
+def test_auth_and_admin_user_management(client):
+    assert client.get("/").json()["docs"]=="/docs"
+    assert client.get("/api/v1").json()["api_base"]=="/api/v1"
+    assert client.post("/api/v1/auth/register").status_code==404
+    assert client.get("/api/v1/auth/me").status_code==401
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    headers={"Authorization":f"Bearer {admin}"}
+    assert client.get("/api/v1/auth/me",headers=headers).json()["role"]=="admin"
+    assert client.post("/api/v1/auth/login",json={"email":"admin@example.com","password":"incorrect-password"}).status_code==401
+    assert client.put("/api/v1/users/1",headers=headers,json={"role":"manager"}).status_code==409
+    created=client.post("/api/v1/users",headers=headers,json={"full_name":"New Person","email":"new@example.com","password":"NewPassword!123","role":"employee"})
+    assert created.status_code==201
+    assert "hashed_password" not in created.json()
+    created_manager=client.post("/api/v1/users",headers=headers,json={"full_name":"New Manager","email":"new.manager@example.com","password":"ManagerPassword!123","role":"manager"})
+    assert created_manager.status_code==201 and created_manager.json()["role"]=="manager"
+
+def test_employee_can_only_see_own_tasks_and_update_status(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    admin_headers={"Authorization":f"Bearer {admin}"}
+    project=client.post("/api/v1/projects",headers=admin_headers,json={"name":"Alpha","description":"","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2]})
+    assert project.status_code==201
+    task=client.post("/api/v1/tasks",headers=admin_headers,json={"title":"Ship work","project_id":project.json()["id"],"assignee_id":2,"due_date":"2026-12-01","priority":"high"})
+    assert task.status_code==201
+    employee=token(client,"employee@example.com","EmployeePassword!123")
+    headers={"Authorization":f"Bearer {employee}"}
+    assert len(client.get("/api/v1/tasks",headers=headers).json())==1
+    assert client.patch(f"/api/v1/tasks/{task.json()['id']}/status",headers=headers,json={"status":"done"}).status_code==200
+    assert client.post("/api/v1/projects",headers=headers,json={}).status_code==403
+
+def test_employee_cannot_read_or_edit_another_employees_task(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin}"}
+    other=client.post("/api/v1/users",headers=ah,json={"full_name":"Other Employee","email":"other@example.com","password":"OtherPassword!123","role":"employee"}).json()
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Restricted project","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2,other["id"]]}).json()
+    own=client.post("/api/v1/tasks",headers=ah,json={"title":"My work","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01"}).json()
+    theirs=client.post("/api/v1/tasks",headers=ah,json={"title":"Private work","project_id":project["id"],"assignee_id":other["id"],"due_date":"2026-12-01"}).json()
+    employee=token(client,"employee@example.com","EmployeePassword!123")
+    eh={"Authorization":f"Bearer {employee}"}
+    assert client.get(f"/api/v1/tasks/{theirs['id']}",headers=eh).status_code==404
+    assert client.put(f"/api/v1/tasks/{own['id']}",headers=eh,json={"title":"Changed","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01"}).status_code==403
+
+def test_manager_only_sees_projects_they_own(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin}"}
+    m1=client.post("/api/v1/users",headers=ah,json={"full_name":"Manager One","email":"manager1@example.com","password":"ManagerPassword!1","role":"manager"}).json()
+    m2=client.post("/api/v1/users",headers=ah,json={"full_name":"Manager Two","email":"manager2@example.com","password":"ManagerPassword!2","role":"manager"}).json()
+    own=client.post("/api/v1/projects",headers=ah,json={"name":"Owned","start_date":"2026-01-01","target_date":"2026-12-31","manager_id":m1["id"]}).json()
+    foreign=client.post("/api/v1/projects",headers=ah,json={"name":"Foreign","start_date":"2026-01-01","target_date":"2026-12-31","manager_id":m2["id"]}).json()
+    manager=token(client,"manager1@example.com","ManagerPassword!1")
+    mh={"Authorization":f"Bearer {manager}"}
+    assert [p["id"] for p in client.get("/api/v1/projects",headers=mh).json()]==[own["id"]]
+    assert client.get(f"/api/v1/projects/{foreign['id']}",headers=mh).status_code==404
+
+def test_team_crud_and_dashboard_progress(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin}"}
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Metrics","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    task=client.post("/api/v1/tasks",headers=ah,json={"title":"Done task","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01","status":"done"})
+    assert task.status_code==201
+    assert client.get("/api/v1/projects",headers=ah).json()[0]["progress"]==100
+    summary=client.get("/api/v1/dashboard/summary",headers=ah).json()
+    assert summary["total_users"]==2 and summary["total_managers"]==0 and summary["total_employees"]==1
+    assert summary["total_tasks"]==1 and summary["overall_completion"]==100
+    team=client.post("/api/v1/teams",headers=ah,json={"name":"Delivery","member_ids":[2]}).json()
+    assert len(team["members"])==1
+    linked=client.put(f"/api/v1/projects/{project['id']}",headers=ah,json={"name":"Metrics","description":"","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2],"team_id":team["id"]})
+    assert linked.status_code==200 and linked.json()["team_id"]==team["id"]
+    assert [p["id"] for p in client.get(f"/api/v1/teams/{team['id']}",headers=ah).json()["projects"]]==[project["id"]]
+    assert len(client.get("/api/v1/tasks",headers=ah,params={"team_id":team["id"]}).json())==1
+    updated=client.put(f"/api/v1/teams/{team['id']}",headers=ah,json={"name":"Delivery Crew","description":"Updated"})
+    assert updated.status_code==200 and updated.json()["name"]=="Delivery Crew"
+    assert client.delete(f"/api/v1/teams/{team['id']}",headers=ah).status_code==204
