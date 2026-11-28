@@ -5,8 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import func, select
 
 from app.main import (
     Activity, Base, DemoSeedRecord, Priority, Project, ProjectMember, Role,
@@ -173,28 +172,48 @@ def add_activity(session, key, *, user_id, project_id, task_id, action, descript
 
 
 def main():
-    Base.metadata.create_all(engine)
     today = date.today()
     now = utc_now()
+    created_users = 0
+    reused_users = 0
     try:
+        Base.metadata.create_all(engine)
         with SessionLocal.begin() as session:
             users = {}
             for name, email, password, role in USERS:
                 key = f"user:{email}"
                 user = marked_record(session, key, User)
                 if user is None:
-                    collision = session.scalar(select(User).where(User.email == email))
+                    collision = session.scalar(
+                        select(User).where(func.lower(User.email) == email.lower())
+                    )
                     if collision:
-                        raise RuntimeError(f"Email {email} is already used by an untracked account; preserving it")
-                    user = User(full_name=name, email=email, hashed_password=pwd.hash(password), role=role)
-                    session.add(user)
-                    session.flush()
-                    register(session, key, user)
-                user.full_name = name
-                user.email = email
-                user.hashed_password = pwd.hash(password)
-                user.role = role
-                user.is_active = True
+                        user = collision
+                        reused_users += 1
+                    else:
+                        user = User(full_name=name, email=email,
+                                    hashed_password=pwd.hash(password), role=role,
+                                    is_active=True)
+                        session.add(user)
+                        session.flush()
+                        register(session, key, user)
+                        created_users += 1
+                else:
+                    reused_users += 1
+
+                # Existing accounts are deliberately preserved. Refuse to seed
+                # linked demo data if an account cannot serve its expected role
+                # or authenticate with the documented demo credential.
+                try:
+                    password_matches = pwd.verify(password, user.hashed_password)
+                except Exception:
+                    password_matches = False
+                if (user.email != email or user.role != role or not user.is_active
+                        or not password_matches):
+                    raise RuntimeError(
+                        f"Existing demo account {email} has a conflicting email, role, "
+                        "active state, or password; it was left unchanged"
+                    )
                 users[email] = user
 
             employees = {key: users[email] for key, email in EMPLOYEE_EMAIL.items()}
@@ -312,12 +331,14 @@ def main():
             summary = {kind: session.query(DemoSeedRecord).filter_by(record_type=kind).count()
                        for kind in ("user", "team", "project", "task", "activity")}
             print("Demo seed complete (local demonstration only).")
-            print(f"Managed records: {summary['user']} users, {summary['team']} teams, {summary['project']} projects, {summary['task']} tasks, {summary['activity']} activities.")
+            print(f"Demo accounts: {created_users} created, {reused_users} existing accounts reused unchanged.")
+            print(f"Seed-managed records: {summary['user']} users, {summary['team']} teams, {summary['project']} projects, {summary['task']} tasks, {summary['activity']} activities.")
             print("Task mix: 12 To Do, 14 In Progress, 10 Done; 4 unfinished tasks have past due dates.")
-            print("Demo account passwords were synchronized from the seed script.")
-    except (SQLAlchemyError, RuntimeError, AssertionError) as exc:
-        print(f"Demo seed failed; the transaction was rolled back: {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc
+            print("Existing demo passwords and account fields were preserved.")
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, RuntimeError) else "database or seed operation failed"
+        print(f"Demo seed failed; transaction was rolled back ({detail}).", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

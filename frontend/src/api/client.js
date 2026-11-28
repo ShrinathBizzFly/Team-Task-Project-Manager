@@ -11,7 +11,13 @@ api.interceptors.request.use(config => {
   return config;
 });
 
-api.interceptors.response.use(response => response, error => {
+api.interceptors.response.use(response => {
+  // Notify the shared header as soon as committed business writes complete.
+  if (response.config.method && response.config.method.toLowerCase() !== 'get') {
+    window.dispatchEvent(new Event('notifications:refresh'));
+  }
+  return response;
+}, error => {
   if (error.response?.status === 401) {
     localStorage.removeItem('access_token');
     if (window.location.pathname !== '/login') window.location.assign('/login');

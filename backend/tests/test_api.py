@@ -140,3 +140,50 @@ def test_task_status_and_overdue_filters_match_dashboard_metrics(client):
     assert len(in_progress)==summary["in_progress"]==1
     assert len(todo)==summary["todo"]==2
     assert len(overdue)==summary["overdue"]==2
+
+
+def test_notification_apis_are_recipient_scoped_and_mutable(client):
+    admin_token=token(client,"admin@example.com","AdminPassword!123")
+    employee_token=token(client,"employee@example.com","EmployeePassword!123")
+    ah={"Authorization":f"Bearer {admin_token}"}; eh={"Authorization":f"Bearer {employee_token}"}
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Notice project","start_date":"2026-11-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    task=client.post("/api/v1/tasks",headers=ah,json={"title":"Notice task","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01"}).json()
+    rows=client.get("/api/v1/notifications",headers=eh).json()
+    assert rows["unread_count"]>=1
+    notice=next(n for n in rows["items"] if n["related_entity_type"]=="task" and n["related_entity_id"]==task["id"])
+    admin_rows=client.get("/api/v1/notifications",headers=ah).json()
+    assert notice["id"] not in {n["id"] for n in admin_rows["items"]}
+    assert client.patch(f"/api/v1/notifications/{notice['id']}",headers=ah,json={"is_read":True}).status_code==404
+    assert client.patch(f"/api/v1/notifications/{notice['id']}",headers=eh,json={"is_read":True}).json()["is_read"] is True
+    unread=client.get("/api/v1/notifications",headers=eh,params={"state":"unread"}).json()
+    assert notice["id"] not in {n["id"] for n in unread["items"]}
+    assert client.patch(f"/api/v1/notifications/{notice['id']}",headers=eh,json={"is_read":False}).json()["is_read"] is False
+    assert client.post("/api/v1/notifications/read-all",headers=eh).json()["updated"]>=1
+    assert client.delete(f"/api/v1/notifications/{notice['id']}",headers=eh).status_code==204
+    assert client.delete(f"/api/v1/notifications/{notice['id']}",headers=ah).status_code==404
+
+
+def test_task_status_events_notify_the_project_owner(client):
+    admin_token=token(client,"admin@example.com","AdminPassword!123"); ah={"Authorization":f"Bearer {admin_token}"}
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Status project","start_date":"2026-11-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    task=client.post("/api/v1/tasks",headers=ah,json={"title":"Status task","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01"}).json()
+    employee=token(client,"employee@example.com","EmployeePassword!123")
+    assert client.patch(f"/api/v1/tasks/{task['id']}/status",headers={"Authorization":f"Bearer {employee}"},json={"status":"in_progress"}).status_code==200
+    owner_items=client.get("/api/v1/notifications",headers=ah).json()["items"]
+    assert any(n["type"]=="task_status_changed" and n["related_entity_id"]==task["id"] for n in owner_items)
+
+
+def test_task_priority_and_deadline_edits_notify_assignee_once(client):
+    admin_token=token(client,"admin@example.com","AdminPassword!123"); ah={"Authorization":f"Bearer {admin_token}"}
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Edit notice project","start_date":"2026-11-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    task=client.post("/api/v1/tasks",headers=ah,json={"title":"Edit notice task","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01","priority":"low"}).json()
+    employee_token=token(client,"employee@example.com","EmployeePassword!123"); eh={"Authorization":f"Bearer {employee_token}"}
+    payload={"title":task["title"],"description":task["description"],"project_id":project["id"],"assignee_id":2,"priority":"high","status":"todo","due_date":"2026-12-05"}
+    assert client.put(f"/api/v1/tasks/{task['id']}",headers=ah,json=payload).status_code==200
+    rows=client.get("/api/v1/notifications",headers=eh).json()["items"]
+    notice=next(n for n in rows if n["type"]=="task_updated" and n["related_entity_id"]==task["id"])
+    assert "deadline" in notice["message"] and "priority" in notice["message"]
+    count=sum(n["type"]=="task_updated" and n["related_entity_id"]==task["id"] for n in rows)
+    assert client.put(f"/api/v1/tasks/{task['id']}",headers=ah,json=payload).status_code==200
+    rows_again=client.get("/api/v1/notifications",headers=eh).json()["items"]
+    assert sum(n["type"]=="task_updated" and n["related_entity_id"]==task["id"] for n in rows_again)==count
