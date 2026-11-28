@@ -1,4 +1,5 @@
 import pytest
+from datetime import date, timedelta
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -45,6 +46,7 @@ def test_auth_and_admin_user_management(client):
     assert "hashed_password" not in created.json()
     created_manager=client.post("/api/v1/users",headers=headers,json={"full_name":"New Manager","email":"new.manager@example.com","password":"ManagerPassword!123","role":"manager"})
     assert created_manager.status_code==201 and created_manager.json()["role"]=="manager"
+    assert [u["id"] for u in client.get("/api/v1/users",headers=headers,params={"role":"manager","is_active":True}).json()]==[created_manager.json()["id"]]
 
 def test_employee_can_only_see_own_tasks_and_update_status(client):
     admin=token(client,"admin@example.com","AdminPassword!123")
@@ -58,6 +60,18 @@ def test_employee_can_only_see_own_tasks_and_update_status(client):
     assert len(client.get("/api/v1/tasks",headers=headers).json())==1
     assert client.patch(f"/api/v1/tasks/{task.json()['id']}/status",headers=headers,json={"status":"done"}).status_code==200
     assert client.post("/api/v1/projects",headers=headers,json={}).status_code==403
+
+def test_employee_can_see_member_project_even_without_assigned_tasks(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin}"}
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Member only","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    employee=token(client,"employee@example.com","EmployeePassword!123")
+    eh={"Authorization":f"Bearer {employee}"}
+    visible=client.get("/api/v1/projects",headers=eh).json()
+    summary=client.get("/api/v1/dashboard/summary",headers=eh).json()
+    assert [row["id"] for row in visible]==[project["id"]]
+    assert summary["total_projects"]==1 and summary["projects"][0]["total_tasks"]==0
+    assert summary["projects"][0]["todo_tasks"]==0 and summary["projects"][0]["in_progress_tasks"]==0
 
 def test_employee_cannot_read_or_edit_another_employees_task(client):
     admin=token(client,"admin@example.com","AdminPassword!123")
@@ -93,6 +107,7 @@ def test_team_crud_and_dashboard_progress(client):
     summary=client.get("/api/v1/dashboard/summary",headers=ah).json()
     assert summary["total_users"]==2 and summary["total_managers"]==0 and summary["total_employees"]==1
     assert summary["total_tasks"]==1 and summary["overall_completion"]==100
+    assert summary["projects"][0]["status"]=="completed" and summary["projects"][0]["completed_tasks"]==1
     team=client.post("/api/v1/teams",headers=ah,json={"name":"Delivery","member_ids":[2]}).json()
     assert len(team["members"])==1
     linked=client.put(f"/api/v1/projects/{project['id']}",headers=ah,json={"name":"Metrics","description":"","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2],"team_id":team["id"]})
@@ -102,7 +117,29 @@ def test_team_crud_and_dashboard_progress(client):
     updated=client.put(f"/api/v1/teams/{team['id']}",headers=ah,json={"name":"Delivery Crew","description":"Updated"})
     assert updated.status_code==200 and updated.json()["name"]=="Delivery Crew"
     assert client.delete(f"/api/v1/teams/{team['id']}",headers=ah).status_code==204
-from test_api import token
+
+def test_task_status_and_overdue_filters_match_dashboard_metrics(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    headers={"Authorization":f"Bearer {admin}"}
+    project=client.post("/api/v1/projects",headers=headers,json={"name":"Filter metrics","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    past=(date.today()-timedelta(days=2)).isoformat()
+    future=(date.today()+timedelta(days=2)).isoformat()
+    task_specs=[("Late todo","todo",past),("Late progress","in_progress",past),("Late done","done",past),("Future todo","todo",future)]
+    created=[]
+    for title,status,due in task_specs:
+        response=client.post("/api/v1/tasks",headers=headers,json={"title":title,"project_id":project["id"],"assignee_id":2,"due_date":due,"status":status})
+        assert response.status_code==201
+        created.append(response.json())
+    overdue=client.get("/api/v1/tasks",headers=headers,params={"overdue":True}).json()
+    done=client.get("/api/v1/tasks",headers=headers,params={"status":"done"}).json()
+    in_progress=client.get("/api/v1/tasks",headers=headers,params={"status":"in_progress"}).json()
+    todo=client.get("/api/v1/tasks",headers=headers,params={"status":"todo"}).json()
+    summary=client.get("/api/v1/dashboard/summary",headers=headers).json()
+    assert {task["id"] for task in overdue}=={created[0]["id"],created[1]["id"]}
+    assert len(done)==summary["completed"]==1
+    assert len(in_progress)==summary["in_progress"]==1
+    assert len(todo)==summary["todo"]==2
+    assert len(overdue)==summary["overdue"]==2
 
 
 def test_notification_apis_are_recipient_scoped_and_mutable(client):
