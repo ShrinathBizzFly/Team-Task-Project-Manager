@@ -10,7 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, asc, create_engine, desc, func, or_, select, Index
+from sqlalchemy import Boolean, Date, DateTime, Enum as SqlEnum, ForeignKey, String, Text, and_, asc, cast, create_engine, desc, exists, false, func, or_, select, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from app.core.config import settings
@@ -310,6 +310,79 @@ def login(body:Login,s:Session=Depends(db)):
 def logout(): return Response(status_code=204)
 @app.get("/api/v1/auth/me")
 def me(u:User=Depends(current_user)): return user_out(u)
+
+@app.get("/api/v1/search")
+def global_search(q:str=Query(min_length=2,max_length=120),type_filter:str=Query("all",alias="type",pattern="^(all|projects|tasks|people|teams)$"),page:int=Query(1,ge=1),limit:int=Query(10,ge=1,le=50),s:Session=Depends(db),u:User=Depends(current_user)):
+    term=q.strip()
+    if len(term)<2:raise HTTPException(422,"Search query must contain at least 2 characters")
+    escaped=term.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+    pattern=f"%{escaped}%"
+    matches=lambda column:column.ilike(pattern,escape="\\")
+    offset=(page-1)*limit
+
+    project_has_tasks=exists(select(Task.id).where(Task.project_id==Project.id))
+    project_has_open_tasks=exists(select(Task.id).where(Task.project_id==Project.id,Task.status!=TaskStatus.done))
+    project_statuses={"completed":and_(project_has_tasks,~project_has_open_tasks),"overdue":and_(Project.target_date<date.today(),~and_(project_has_tasks,~project_has_open_tasks)),"active":and_(Project.target_date>=date.today(),~and_(project_has_tasks,~project_has_open_tasks))}
+    project_search=[matches(Project.name),matches(Project.description),Project.owner.has(matches(User.full_name))]
+    project_search.extend(condition for status_name,condition in project_statuses.items() if term.lower() in status_name)
+    project_scope=[]
+    if u.role==Role.manager:project_scope.append(Project.owner_id==u.id)
+    elif u.role==Role.employee:
+        project_scope.append(or_(Project.id.in_(select(ProjectMember.project_id).where(ProjectMember.user_id==u.id)),Project.id.in_(select(Task.project_id).where(Task.assignee_id==u.id))))
+    project_where=and_(*project_scope,or_(*project_search))
+    project_count=s.scalar(select(func.count(Project.id)).where(project_where)) or 0
+
+    task_scope=[]
+    if u.role==Role.employee:task_scope.append(Task.assignee_id==u.id)
+    elif u.role==Role.manager:task_scope.append(Project.owner_id==u.id)
+    task_search=or_(matches(Task.title),matches(Task.description),cast(Task.status,String).ilike(pattern,escape="\\"),cast(Task.priority,String).ilike(pattern,escape="\\"),matches(User.full_name),matches(Project.name))
+    task_where=and_(*task_scope,task_search)
+    task_count=s.scalar(select(func.count(Task.id)).join(Project,Project.id==Task.project_id).join(User,User.id==Task.assignee_id).where(task_where)) or 0
+
+    if u.role==Role.admin:
+        people_scope=[]
+    elif u.role==Role.manager:
+        people_scope=[and_(User.role==Role.employee,or_(User.id.in_(select(TeamMember.user_id).join(Team,Team.id==TeamMember.team_id).where(Team.manager_id==u.id)),User.id.in_(select(ProjectMember.user_id).join(Project,Project.id==ProjectMember.project_id).where(Project.owner_id==u.id)),User.id.in_(select(Task.assignee_id).join(Project,Project.id==Task.project_id).where(Project.owner_id==u.id))))]
+    else:
+        people_scope=[false()]
+    people_search=[matches(User.full_name),matches(User.email),cast(User.role,String).ilike(pattern,escape="\\")]
+    if "inactive" in term.lower() or "inact" in term.lower():people_search.append(User.is_active.is_(False))
+    elif "active" in term.lower():people_search.append(User.is_active.is_(True))
+    people_where=and_(*people_scope,or_(*people_search))
+    people_count=s.scalar(select(func.count(User.id)).where(people_where)) or 0
+
+    if u.role==Role.admin:team_scope=[]
+    elif u.role==Role.manager:team_scope=[Team.manager_id==u.id]
+    else:team_scope=[false()]
+    member_match=exists(select(TeamMember.user_id).join(User,User.id==TeamMember.user_id).where(TeamMember.team_id==Team.id,or_(matches(User.full_name),matches(User.email),cast(User.role,String).ilike(pattern,escape="\\"))))
+    manager_match=Team.manager.has(or_(matches(User.full_name),matches(User.email)))
+    team_where=and_(*team_scope,or_(matches(Team.name),matches(Team.description),manager_match,member_match))
+    team_count=s.scalar(select(func.count(Team.id)).where(team_where)) or 0
+
+    counts={"projects":project_count,"tasks":task_count,"people":people_count,"teams":team_count}
+    results=[]
+    categories=("projects","tasks","people","teams") if type_filter=="all" else (type_filter,)
+    if "projects" in categories:
+        for project in s.scalars(select(Project).where(project_where).order_by(Project.name,Project.id).offset(offset).limit(limit)).all():
+            item=project_out(project,s)
+            results.append({"type":"project","id":project.id,"title":project.name,"description":project.description or "","status":item["status"],"progress":item["progress"],"completed_tasks":item["completed_tasks"],"total_tasks":item["total_tasks"],"due_date":project.target_date.isoformat(),"manager":item["manager"]})
+    if "tasks" in categories:
+        query=select(Task).join(Project,Project.id==Task.project_id).join(User,User.id==Task.assignee_id).where(task_where).order_by(Task.title,Task.id).offset(offset).limit(limit)
+        for task in s.scalars(query).all():
+            item=task_out(task,s)
+            results.append({"type":"task","id":task.id,"title":task.title,"description":task.description or "","project_id":task.project_id,"project":item["project"],"assignee":item["assignee"],"priority":item["priority"],"status":item["status"],"due_date":task.due_date.isoformat()})
+    if "people" in categories:
+        for person in s.scalars(select(User).where(people_where).order_by(User.full_name,User.id).offset(offset).limit(limit)).all():
+            results.append({"type":"person","id":person.id,"title":person.full_name,"description":person.email,"email":person.email,"role":person.role.value,"is_active":person.is_active})
+    if "teams" in categories:
+        for team in s.scalars(select(Team).where(team_where).order_by(Team.name,Team.id).offset(offset).limit(limit)).all():
+            member_count=s.scalar(select(func.count(TeamMember.user_id)).where(TeamMember.team_id==team.id)) or 0
+            manager=s.get(User,team.manager_id)
+            results.append({"type":"team","id":team.id,"title":team.name,"description":team.description or "","manager":manager.full_name if manager else "","member_count":member_count})
+
+    total=sum(counts.values()) if type_filter=="all" else counts[type_filter]
+    total_pages=max((count+limit-1)//limit for count in (counts.values() if type_filter=="all" else [total]))
+    return {"query":term,"type":type_filter,"page":page,"limit":limit,"total":total,"total_pages":total_pages,"has_more":page<total_pages,"counts":counts,"results":results}
 
 @app.get("/api/v1/users")
 def list_users(search:str="",role:Optional[Role]=None,is_active:Optional[bool]=None,sort_by:str="full_name",descending:bool=False,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),s:Session=Depends(db),u:User=Depends(roles(Role.admin,Role.manager))):

@@ -18,8 +18,8 @@ const roles = [
 ];
 
 function Brand({ light = false }) {
-  return <Link to="/" className={`public-brand ${light ? 'public-brand-light' : ''}`} aria-label="TeamFlow home">
-    <span className="public-brand-icon"><CheckCircle2 size={18}/></span><span>TeamFlow</span>
+  return <Link to="/" className={`public-brand ${light ? 'public-brand-light' : ''}`} aria-label="TeamSpace home">
+    <span className="public-brand-icon"><CheckCircle2 size={18}/></span><span>TeamSpace</span>
   </Link>;
 }
 
@@ -95,8 +95,8 @@ export function LandingPage({ user }) {
 
       <section className="landing-section about-section" id="about">
         <div className="about-mark"><CheckCircle2 size={24}/></div>
-        <div><span className="section-eyebrow">About TeamFlow</span><h2>One Workspace.<br/>Better Teamwork.</h2></div>
-        <p>TeamFlow is a simple project and task management platform designed to help teams plan their work, organize responsibilities, and monitor project progress. It brings managers and employees together in one organized workspace.</p>
+        <div><span className="section-eyebrow">About TeamSpace</span><h2>One Workspace.<br/>Better Teamwork.</h2></div>
+        <p>TeamSpace is a simple project and task management platform designed to help teams plan their work, organize responsibilities, and monitor project progress. It brings managers and employees together in one organized workspace.</p>
       </section>
 
       <section className="landing-cta">
@@ -108,14 +108,14 @@ export function LandingPage({ user }) {
     <footer className="public-footer"><div className="footer-main"><div className="footer-brand-block"><Brand light/><p>Plan projects, organize tasks, and help your team move forward together.</p></div>
       <div className="footer-links"><div><strong>Explore</strong><a href="#home">Home</a><a href="#features">Features</a><a href="#about">About</a></div>
         <div><strong>Workspace</strong><Link to="/login">Login</Link></div></div></div>
-      <div className="footer-bottom"><span>© {new Date().getFullYear()} TeamFlow. All rights reserved.</span><a href="#home">Back to top ↑</a></div>
+      <div className="footer-bottom"><span>© {new Date().getFullYear()} TeamSpace. All rights reserved.</span><a href="#home">Back to top ↑</a></div>
     </footer>
   </div>;
 }
 
 function DashboardPreview() {
-  return <div className="preview-frame" aria-label="Illustration of the TeamFlow project dashboard">
-    <div className="preview-topbar"><div className="preview-brand"><span className="preview-logo"><CheckCircle2 size={14}/></span> teamflow</div><span className="preview-date">Workspace overview</span><span className="preview-user">TM</span></div>
+  return <div className="preview-frame" aria-label="Illustration of the TeamSpace project dashboard">
+    <div className="preview-topbar"><div className="preview-brand"><span className="preview-logo"><CheckCircle2 size={14}/></span> TeamSpace</div><span className="preview-date">Workspace overview</span><span className="preview-user">TM</span></div>
     <div className="preview-body"><aside className="preview-sidebar"><span className="preview-side-active"><LayoutDashboard size={12}/> Overview</span><span><FolderKanban size={12}/> Projects</span><span><ClipboardList size={12}/> Tasks</span><span><Users size={12}/> Team</span></aside>
       <div className="preview-content"><div className="preview-greeting"><div><small>Good morning, team</small><strong>Project overview</strong></div><span className="preview-chip">This month</span></div>
         <div className="preview-metrics"><div><small>Active projects</small><strong>06</strong><i className="metric-bar yellow-bar"/></div><div><small>Tasks completed</small><strong>24 <small>of 38</small></strong><i className="metric-bar green-bar"/></div></div>

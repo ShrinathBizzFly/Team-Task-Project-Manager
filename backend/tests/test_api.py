@@ -187,3 +187,28 @@ def test_task_priority_and_deadline_edits_notify_assignee_once(client):
     assert client.put(f"/api/v1/tasks/{task['id']}",headers=ah,json=payload).status_code==200
     rows_again=client.get("/api/v1/notifications",headers=eh).json()["items"]
     assert sum(n["type"]=="task_updated" and n["related_entity_id"]==task["id"] for n in rows_again)==count
+
+
+def test_global_search_returns_categories_and_enforces_employee_scope(client):
+    admin=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin}"}
+    outsider=client.post("/api/v1/users",headers=ah,json={"full_name":"Needle Person","email":"needle@example.com","password":"NeedlePassword!123","role":"employee"}).json()
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Needle Project","description":"Searchable project","start_date":"2026-01-01","target_date":"2026-12-31","member_ids":[2]}).json()
+    task=client.post("/api/v1/tasks",headers=ah,json={"title":"Needle Task","project_id":project["id"],"assignee_id":2,"due_date":"2026-12-01"}).json()
+    team=client.post("/api/v1/teams",headers=ah,json={"name":"Needle Team","description":"Searchable team","member_ids":[2]}).json()
+
+    assert client.get("/api/v1/search",params={"q":"Needle"}).status_code==401
+    admin_results=client.get("/api/v1/search",headers=ah,params={"q":"Needle"})
+    assert admin_results.status_code==200
+    assert {item["type"] for item in admin_results.json()["results"]}=={"project","task","person","team"}
+    assert outsider["email"] in {item.get("email") for item in admin_results.json()["results"] if item["type"]=="person"}
+    assert client.get("/api/v1/search",headers=ah,params={"q":"Needle","type":"tasks","page":1,"limit":1}).json()["total"]==1
+
+    employee=token(client,"employee@example.com","EmployeePassword!123")
+    eh={"Authorization":f"Bearer {employee}"}
+    employee_results=client.get("/api/v1/search",headers=eh,params={"q":"Needle"}).json()
+    assert {item["id"] for item in employee_results["results"] if item["type"]=="project"}=={project["id"]}
+    assert {item["id"] for item in employee_results["results"] if item["type"]=="task"}=={task["id"]}
+    assert employee_results["counts"]["people"]==0
+    assert employee_results["counts"]["teams"]==0
+    assert client.get("/api/v1/search",headers=ah,params={"q":"x"}).status_code==422
