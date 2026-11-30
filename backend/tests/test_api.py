@@ -44,8 +44,13 @@ def test_auth_and_admin_user_management(client):
     created=client.post("/api/v1/users",headers=headers,json={"full_name":"New Person","email":"new@example.com","password":"NewPassword!123","role":"employee"})
     assert created.status_code==201
     assert "hashed_password" not in created.json()
+    assert client.post("/api/v1/users",headers=headers,json={"full_name":"New Person","email":"new@example.com","password":"NewPassword!123","role":"employee"}).status_code==409
+    assert client.post("/api/v1/users",headers=headers,json={"full_name":"New Admin","email":"new.admin@example.com","password":"NewPassword!123","role":"admin"}).status_code==403
+    assert client.post("/api/v1/auth/login",json={"email":"new@example.com","password":"NewPassword!123"}).status_code==200
     created_manager=client.post("/api/v1/users",headers=headers,json={"full_name":"New Manager","email":"new.manager@example.com","password":"ManagerPassword!123","role":"manager"})
     assert created_manager.status_code==201 and created_manager.json()["role"]=="manager"
+    manager_headers={"Authorization":f"Bearer {token(client,'new.manager@example.com','ManagerPassword!123')}"}
+    assert client.post("/api/v1/users",headers=manager_headers,json={"full_name":"Blocked Person","email":"blocked@example.com","password":"NewPassword!123","role":"employee"}).status_code==403
     assert [u["id"] for u in client.get("/api/v1/users",headers=headers,params={"role":"manager","is_active":True}).json()]==[created_manager.json()["id"]]
 
 def test_employee_can_only_see_own_tasks_and_update_status(client):
@@ -161,6 +166,41 @@ def test_notification_apis_are_recipient_scoped_and_mutable(client):
     assert client.post("/api/v1/notifications/read-all",headers=eh).json()["updated"]>=1
     assert client.delete(f"/api/v1/notifications/{notice['id']}",headers=eh).status_code==204
     assert client.delete(f"/api/v1/notifications/{notice['id']}",headers=ah).status_code==404
+
+
+def test_admin_employee_creation_notifies_admin_then_only_assigned_manager(client):
+    admin_token=token(client,"admin@example.com","AdminPassword!123")
+    ah={"Authorization":f"Bearer {admin_token}"}
+    manager_a=client.post("/api/v1/users",headers=ah,json={"full_name":"Manager A","email":"manager.a@example.com","password":"ManagerPassword!123","role":"manager"}).json()
+    manager_b=client.post("/api/v1/users",headers=ah,json={"full_name":"Manager B","email":"manager.b@example.com","password":"ManagerPassword!123","role":"manager"}).json()
+    employee=client.post("/api/v1/users",headers=ah,json={"full_name":"New Employee","email":"new.employee@example.com","password":"EmployeePassword!123","role":"employee"}).json()
+
+    admin_notices=client.get("/api/v1/notifications",headers=ah).json()["items"]
+    assert any(n["title"]=="Employee Account Created" and "New Employee" in n["message"] for n in admin_notices)
+    manager_a_token=token(client,"manager.a@example.com","ManagerPassword!123")
+    manager_b_token=token(client,"manager.b@example.com","ManagerPassword!123")
+    mah={"Authorization":f"Bearer {manager_a_token}"}; mbh={"Authorization":f"Bearer {manager_b_token}"}
+    assert not any(n["type"]=="employee_assigned" for n in client.get("/api/v1/notifications",headers=mah).json()["items"])
+    assert not any(n["type"]=="employee_assigned" for n in client.get("/api/v1/notifications",headers=mbh).json()["items"])
+
+    team=client.post("/api/v1/teams",headers=mah,json={"name":"Manager A Team","member_ids":[]}).json()
+    assert client.post(f"/api/v1/teams/{team['id']}/members",headers=ah,json={"user_id":employee["id"]}).status_code==201
+    a_notices=client.get("/api/v1/notifications",headers=mah).json()
+    assignment=next(n for n in a_notices["items"] if n["type"]=="employee_assigned")
+    assert assignment["title"]=="New Employee Added" and "New Employee" in assignment["message"]
+    assert assignment["related_entity_type"]=="team" and assignment["related_entity_id"]==team["id"]
+    assert a_notices["unread_count"]>=1
+    b_notices=client.get("/api/v1/notifications",headers=mbh).json()["items"]
+    assert not any(n["type"]=="employee_assigned" for n in b_notices)
+    assert client.patch(f"/api/v1/notifications/{assignment['id']}",headers=mbh,json={"is_read":True}).status_code==404
+    assert client.patch(f"/api/v1/notifications/{assignment['id']}",headers=mah,json={"is_read":True}).json()["is_read"] is True
+
+    team_b=client.post("/api/v1/teams",headers=mbh,json={"name":"Manager B Team","member_ids":[]}).json()
+    project=client.post("/api/v1/projects",headers=ah,json={"name":"Shared responsibility project","start_date":"2026-11-01","target_date":"2026-12-31","manager_id":manager_a["id"],"team_id":team_b["id"],"member_ids":[employee["id"]]}).json()
+    a_project_notices=[n for n in client.get("/api/v1/notifications",headers=mah).json()["items"] if n["type"]=="employee_assigned" and n["related_entity_type"]=="project" and n["related_entity_id"]==project["id"]]
+    b_team_notices=[n for n in client.get("/api/v1/notifications",headers=mbh).json()["items"] if n["type"]=="employee_assigned" and n["related_entity_type"]=="team" and n["related_entity_id"]==team_b["id"]]
+    assert len(a_project_notices)==1 and len(b_team_notices)==1
+    assert "Shared responsibility project" in b_team_notices[0]["message"]
 
 
 def test_task_status_events_notify_the_project_owner(client):
